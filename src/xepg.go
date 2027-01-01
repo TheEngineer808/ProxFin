@@ -403,6 +403,13 @@ func createXEPGMapping() {
 	return
 }
 
+// streamHash identifies a stream of a playlist, as the hashes in
+// createXEPGDatabase and cleanupXEPG do.
+func streamHash(url, tvgID, fileM3UID string) string {
+	hash := md5.Sum([]byte(url + tvgID + fileM3UID))
+	return hex.EncodeToString(hash[:])
+}
+
 // XEPG Datenbank erstellen / aktualisieren
 func createXEPGDatabase() (err error) {
 
@@ -437,43 +444,12 @@ func createXEPGDatabase() (err error) {
 	// Streams read the provider maps in Settings under providerMutex.
 	withProviders(func() { Settings = reloaded })
 
+	// Give the channels the current URLs of their streams. Before duplicates
+	// are removed: channels that share a URL by mistake are not duplicates.
+	relinkChannels()
+
 	// Remove duplicate channels from existing XEPG database based on new hash logic
 	removeDuplicateChannels()
-
-	// Get current M3U channels
-	m3uChannels := make(map[string]M3UChannelStructXEPG)
-	for _, dsa := range Data.Streams.Active {
-		var m3uChannel M3UChannelStructXEPG
-		err = json.Unmarshal([]byte(mapToJSON(dsa)), &m3uChannel)
-		if err == nil {
-			// Use tvg-id as the key for matching channels
-			key := m3uChannel.TvgID
-			if key == "" {
-				key = m3uChannel.TvgName
-			}
-			m3uChannels[key] = m3uChannel
-		}
-	}
-
-	// Update URLs in XEPG database
-	for id, dxc := range Data.XEPG.Channels {
-		var xepgChannel XEPGChannelStruct
-		err = json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
-		if err == nil {
-			// Find matching M3U channel using tvg-id or tvg-name
-			key := xepgChannel.TvgID
-			if key == "" {
-				key = xepgChannel.TvgName
-			}
-			if m3uChannel, ok := m3uChannels[key]; ok {
-				// Always update URL if it's different
-				if xepgChannel.URL != m3uChannel.URL {
-					xepgChannel.URL = m3uChannel.URL
-					Data.XEPG.Channels[id] = xepgChannel
-				}
-			}
-		}
-	}
 
 	// Save updated XEPG database
 	err = saveMapToJSONFile(System.File.XEPG, Data.XEPG.Channels)
@@ -540,8 +516,17 @@ func createXEPGDatabase() (err error) {
 	}
 
 	// Database channels by playlist and UUID, for streams whose hash is not
-	// in the database (e.g. a changed URL)
-	var byUUID = newUUIDMatcher(xepgChannelsValuesMap, Data.Streams.Inactive)
+	// in the database (e.g. a changed URL). Only channels that have no stream:
+	// several streams can have the same name, and matching one to another
+	// stream's channel would take the channel away from that stream.
+	var channelsWithoutStream = make(map[string]XEPGChannelStruct, len(xepgChannelsValuesMap))
+	for channelHash, channel := range xepgChannelsValuesMap {
+		channelsWithoutStream[channelHash] = channel
+	}
+	for _, dsa := range Data.Streams.Active {
+		delete(channelsWithoutStream, streamHash(streamField(dsa, "url"), streamField(dsa, "tvg-id"), streamField(dsa, "_file.m3u.id")))
+	}
+	var byUUID = newUUIDMatcher(channelsWithoutStream, Data.Streams.Inactive)
 
 	for _, dsa := range Data.Streams.Active {
 		var channelExists = false  // Entscheidet ob ein Kanal neu zu Datenbank hinzugefügt werden soll.  Decides whether a channel should be added to the database
@@ -586,6 +571,7 @@ func createXEPGDatabase() (err error) {
 			channelExists = true
 			channelHasUUID = true
 			currentXEPGID = dxc.XEPG
+			byUUID.remove(dxc)
 		}
 
 		switch channelExists {
@@ -773,7 +759,6 @@ func createXEPGDatabase() (err error) {
 			newChannel.ChannelUniqueID = m3uChannelHash
 			Data.XEPG.Channels[xepg] = newChannel
 			xepgChannelsValuesMap[m3uChannelHash] = newChannel
-			byUUID.add(newChannel)
 
 		}
 	}
@@ -1919,6 +1904,17 @@ func (m *uuidMatcher) add(channel XEPGChannelStruct) {
 	if len(channel.UUIDValue) > 0 {
 		var key = uuidMatcherKey(channel.FileM3UID, channel.UUIDValue)
 		m.channels[key] = append(m.channels[key], channel)
+	}
+}
+
+// remove takes out a channel that has been matched to a stream.
+func (m *uuidMatcher) remove(channel XEPGChannelStruct) {
+	var key = uuidMatcherKey(channel.FileM3UID, channel.UUIDValue)
+	for i, c := range m.channels[key] {
+		if c.XEPG == channel.XEPG {
+			m.channels[key] = append(m.channels[key][:i:i], m.channels[key][i+1:]...)
+			return
+		}
 	}
 }
 
