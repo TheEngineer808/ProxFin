@@ -114,6 +114,9 @@ func getProviderData(fileType, fileID string) (err error) {
 			if err != nil {
 				return err
 			}
+			if err = checkForEmptyPlaylist(data, fileType, len(newM3u)); err != nil {
+				return err
+			}
 
 			var m3uContent strings.Builder
 			m3uContent.WriteString("#EXTM3U\n")
@@ -138,6 +141,11 @@ func getProviderData(fileType, fileID string) (err error) {
 
 		case "hdhr":
 			_, err = jsonToInterface(string(body))
+			if err == nil {
+				if channels, errParse := makeInteraceFromHDHR(body, "", id); errParse == nil {
+					err = checkForEmptyPlaylist(data, fileType, len(channels))
+				}
+			}
 
 		case "xmltv":
 			err = checkXMLCompatibility(id, body)
@@ -335,6 +343,29 @@ func getProviderData(fileType, fileID string) (err error) {
 	}
 
 	return
+}
+
+// checkForEmptyPlaylist returns an error if a download without channels
+// would replace a playlist that has some. Providers answer so during an
+// outage or while an account is locked, with status 200 like any other
+// download. Saving that empty playlist made the database cleanup delete every
+// channel, with the user's numbers, names and mappings. The error is handled
+// like a failed download: the previous playlist stays in use.
+//
+// A playlist without channels so far may be empty, e.g. a new one.
+func checkForEmptyPlaylist(data map[string]interface{}, fileType string, channels int) error {
+
+	if channels > 0 {
+		return nil
+	}
+
+	filename, _ := data[providerFileKey].(string)
+	previous, err := parsePlaylist(System.Folder.Data+filename, fileType)
+	if err != nil || len(previous) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("the download has no channels, keeping the previous playlist (%d channels)", len(previous))
 }
 
 // Timeouts for playlist and EPG downloads. They detect a server that does
